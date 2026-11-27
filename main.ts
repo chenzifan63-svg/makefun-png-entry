@@ -1,6 +1,7 @@
+import { optimalDeflate } from './deflate.mjs';
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { crc32, constants, inflateSync, deflateSync } from 'node:zlib';
+import { crc32, constants, inflateSync, deflateSync, deflateRawSync } from 'node:zlib';
 
 const SIG = Buffer.from([137,80,78,71,13,10,26,10]);
 function getPixels(png: Buffer) {
@@ -71,13 +72,13 @@ function candidates(rgba:Buffer, w:number) {
   };
   if(grey && opaque) channels(1,0);
   else if(grey) channels(2,4);
-  else if(opaque) channels(3,2);
+  else if(opaque) {if(cap || table.size>80 || words.length<65536)channels(3,2);}
   else channels(4,6);
   if(hasKey&&!opaque) {
     const alpha=grey?Buffer.from([0,key&255]):Buffer.from([0,key&255,0,(key>>>8)&255,0,key>>>16]);
     grey?channels(1,0,alpha):channels(3,2,alpha);
   }
-  if(!cap) {
+  if(!cap && !(grey && opaque && table.size>64)) {
     const bytes=(x:number)=>[x&255,(x>>>8)&255,(x>>>16)&255,x>>>24];
     const values=[...table.keys()], bytesList=values.map(bytes);
     const baseLookup=new Map(values.map((x,i)=>[x,i]));
@@ -89,9 +90,7 @@ function candidates(rgba:Buffer, w:number) {
       if(i>=w){const a=idx[i-w];if(a!==x){edge[a*n+x]++;edge[x*n+a]++;}}
     }
     const indices=values.map((_,i)=>i);
-    const lum=([r,g,b]:number[])=>r*299+g*587+b*114;
     const first=indices.slice(), frequency=indices.slice().sort((a,b)=>table.get(values[b])!-table.get(values[a])!);
-    const light=indices.slice().sort((a,b)=>lum(bytesList[a])-lum(bytesList[b]));
     const near:number[]=[frequency[0]];
     const left=new Set(indices);left.delete(near[0]);
     while(left.size) {
@@ -105,7 +104,7 @@ function candidates(rgba:Buffer, w:number) {
       near.push(best);left.delete(best);
     }
     const seen=new Set<string>();
-    for(const order of [first,frequency,light,near]) {
+    for(const order of [first,near]) {
       order.sort((a,b)=>+(bytesList[a][3]===255)-+(bytesList[b][3]===255));
       const pattern=order.join(',');if(seen.has(pattern))continue;seen.add(pattern);
       const palette=Buffer.allocUnsafe(n*3), alpha=Buffer.alloc(n), px=Buffer.allocUnsafe(words.length), perm=new Uint8Array(n);
@@ -124,18 +123,55 @@ function candidates(rgba:Buffer, w:number) {
 type Trial={raw:Buffer,form:Form, data:Buffer, size:number, index:number};
 const Z=constants;
 function overhead(f:Form){return 57+(f.palette?12+f.palette.length:0)+(f.alpha?12+f.alpha.length:0);}
+// Trial one dictionary-aware scan-line predictor. Each row is evaluated against
+// the actual filtered history chosen above it, not just an isolated byte histogram.
+function rowLZ(form:Form,w:number,h:number) {
+  const n=w*form.ch,ch=form.ch,s=n+1,out=Buffer.allocUnsafe(s*h),f=Array.from({length:5},()=>Buffer.allocUnsafe(s));
+  let repeated=false;
+  for(let y=0;y<h;y++){
+    const src=y*n,p=form.pixels,at=y*s;
+    const same=y>0&&p.subarray(src,src+n).equals(p.subarray(src-n,src));
+    if(same&&repeated){out.copy(out,at,at-s,at);continue;}repeated=same;
+    for(let t=0;t<5;t++)f[t][0]=t;
+    for(let x=0;x<n;x++){const cur=p[src+x],left=x>=ch?p[src+x-ch]:0,up=y?p[src+x-n]:0,ul=y&&x>=ch?p[src+x-n-ch]:0;
+      f[0][x+1]=cur;f[1][x+1]=cur-left;f[2][x+1]=cur-up;f[3][x+1]=cur-((left+up)>>1);f[4][x+1]=cur-paeth(left,up,ul);}
+    const dict=out.subarray(Math.max(0,at-12288),at);let best=Infinity,win=0;
+    for(let t=0;t<5;t++){const size=deflateRawSync(f[t],{dictionary:dict,level:4,memLevel:6,chunkSize:1024}).length;
+      const cost=size*8+(y&&out[at-s]===t?0:2)+(t===0?0:1);
+      if(cost<best){win=t;best=cost;}}
+    f[win].copy(out,at);
+  }
+  return out;
+}
+// Prefer coherent scan-line strategies within image bands. Compare real compressed
+// lengths with neighboring encoded bytes as a dictionary; include the five fixed
+// and five mixed predictors, switching only when the local result warrants it.
+function bandLZ(raw:Buffer[],s:number,h:number,rows:number){
+ const out=Buffer.allocUnsafe(h*s);
+ for(let y=0;y<h;y+=rows){const at=y*s,end=Math.min(h,y+rows)*s,dict=out.subarray(Math.max(0,at-32768),at);let win=0,best=Infinity;
+   for(let k=0;k<raw.length;k++){const bytes=raw[k].subarray(at,end);let copy=false;
+     for(let j=0;j<k;j++)if(raw[j].subarray(at,end).equals(bytes)){copy=true;break;}if(copy)continue;
+     const sz=deflateRawSync(bytes,{level:5,memLevel:8,dictionary:dict,chunkSize:4096}).length;
+     if(sz<best){win=k;best=sz;}
+   }
+   raw[win].copy(out,at,at,end);
+ }
+ return out;
+}
 function search(w:number,h:number,rgba:Buffer){
   let winner:Trial|undefined, serial=0;
-  const trialByMode:Trial[]=[];
+  let bestFormRaw:Buffer[]=[];
   for (const form of candidates(rgba,w)) {
     const n=w*form.ch, cols=n+1, total=cols*h;
     const raw=Array.from({length:10},()=>Buffer.allocUnsafe(total));
     const counts=new Int32Array(256), pairSeen=new Int32Array(65536);
     const f=Array.from({length:5},()=>Buffer.allocUnsafe(n));
     const entropy=Float64Array.from({length:n+1},(_,i)=>i?i*Math.log2(i):0);
-    let stamp=0;
+    let stamp=0,previousRowRepeated=false;
     for(let y=0;y<h;y++) {
       const src=y*n, at=y*cols, prior=src-n, pixels=form.pixels, ch=form.ch;
+      const repeat=y>0&&pixels.subarray(src,src+n).equals(pixels.subarray(prior,src));
+      if(repeat&&previousRowRepeated){for(const sheet of raw)sheet.copy(sheet,at,at-cols,at);continue;}previousRowRepeated=repeat;
       for(let i=0;i<n;i++) {
         const cur=pixels[src+i], a=i>=ch?pixels[src+i-ch]:0;
         const b=y?pixels[prior+i]:0, c=y&&i>=ch?pixels[prior+i-ch]:0;
@@ -168,32 +204,39 @@ function search(w:number,h:number,rgba:Buffer){
         raw[5+j][at]=t;f[t].copy(raw[5+j],at+1);
       }
     }
-    const trials:Trial[]=[];
-    for(let k=0;k<raw.length;k++) {
+    const trials:Trial[]=[],rank:{k:number,cost:number}[]=[];
+    // Sample a spread of bands to avoid encoding ten complete candidates per
+    // palette permutation. Finalists are always remeasured at full resolution.
+    const span=Math.min(12,h),step=Math.max(1,Math.floor((h-span)/7));
+    for(let k=0;k<raw.length;k++){
+      let cost=0;
+      for(let y=0;y+span<=h;y+=step){
+        cost+=deflateRawSync(raw[k].subarray(y*cols,(y+span)*cols),{level:4,memLevel:7}).length;
+        if(h===span)break;
+      }
+      rank.push({k,cost});
+    }
+    rank.sort((a,b)=>a.cost-b.cost||a.k-b.k);
+    for(const {k} of rank.slice(0,3)) {
       const data=deflateSync(raw[k],{level:5,memLevel:9});
       trials.push({raw:raw[k],form,data,size:data.length+overhead(form),index:serial++});
     }
     trials.sort((x,y)=>x.size-y.size||x.index-y.index);
-    trialByMode.push(...trials.slice(0,3));
+    if(!winner || trials[0].size<winner.size){winner=trials[0];bestFormRaw=raw;}
   }
-  trialByMode.sort((x,y)=>x.size-y.size||x.index-y.index);
-  const options=[
-    {level:7,memLevel:9},
-    {level:8,memLevel:9},
-    {level:9,memLevel:9},
-    {level:9,memLevel:8},
-    {level:8,memLevel:8},
-    {level:9,memLevel:9,strategy:Z.Z_FILTERED}
-  ];
-  for(const [i,t] of trialByMode.slice(0,5).entries()) {
-    for(const p of options.slice(0,i<3?options.length:3)){
-      const data=deflateSync(t.raw,p), size=data.length+overhead(t.form);
-      if(size<t.size){t.size=size;t.data=data;}
-    }
-    if(!winner||t.size<winner.size)winner=t;
+  if(!winner)throw Error("No representation");
+  let t=winner;
+  if(t.form.type!==3)bestFormRaw.push(rowLZ(t.form,w,h));
+  {
+    const stripes=bandLZ(bestFormRaw,w*t.form.ch+1,h,12);
+    const z=deflateSync(stripes,{level:5,memLevel:9});
+    if(z.length<t.data.length)t={...t,raw:stripes,data:z};
   }
-  if(!winner)throw Error('No candidate produced');
-  return output(w,h,winner.form,winner.data);
+  // Little structure exists to exploit in an almost-incompressible stream.
+  // Keep deterministic work bounded there instead of running a second compressor.
+  bestFormRaw=[];
+  const opt=t.data.length*2>t.raw.length ? t.data : optimalDeflate(t.raw,w*t.form.ch+1,t.form.ch);
+  return output(w,h,t.form,opt.length<t.data.length?opt:t.data);
 }
 const I=process.env.MAKEFUN_INPUT_DIR??'/input';
 const O=process.env.MAKEFUN_OUTPUT_DIR??'/output';
