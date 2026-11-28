@@ -1,4 +1,11 @@
-import { optimalDeflate } from './deflate.mjs';
+import {groupPath} from './row-groups.mjs';
+import {mosaic} from './mosaic.mjs';
+import {rebuild} from './reverse.mjs';
+import {recode} from './codebook.mjs';
+import {finish} from './finish.mjs';
+import {repairPath,residualRows} from './lookahead.mjs';
+import {chooseFilterPath,combinePaths} from './filter-path.mjs';
+import { stripeBits } from './phrase-graph.mjs';
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { crc32, constants, inflateSync, deflateSync, deflateRawSync } from 'node:zlib';
@@ -234,9 +241,59 @@ function search(w:number,h:number,rgba:Buffer){
   }
   // Little structure exists to exploit in an almost-incompressible stream.
   // Keep deterministic work bounded there instead of running a second compressor.
+  const stride=w*t.form.ch+1;
+  // For large native streams the bounded final stage often cannot refine a
+  // proxy's choice. Keep the incumbent and skip the secondary path search.
+  const explore=t.data.length<=327680 && (t.form.ch>=3 || t.form.type===0);
+  const alternative=explore?chooseFilterPath(t.raw,bestFormRaw,stride,h):null;
+  const paletteSheets=t.form.type===3?bestFormRaw.slice(0,5):null;
   bestFormRaw=[];
-  const opt=t.data.length*2>t.raw.length ? t.data : optimalDeflate(t.raw,w*t.form.ch+1,t.form.ch);
-  return output(w,h,t.form,opt.length<t.data.length?opt:t.data);
+  let selected=t.raw,selectedNine:Buffer|null=null;
+  if(alternative && !alternative.equals(t.raw)){
+    // Price possible paths with native DEFLATE. Only the selected raw input
+    // goes through match discovery, optimal parsing and block reconstruction.
+    const span=Math.ceil(32768/stride)*stride;
+    const compress=(raw:Buffer)=>deflateSync(raw,{level:9,memLevel:9});
+    const original=compress(t.raw), challenger=compress(alternative);
+    let cost=original.length;selectedNine=original;
+    if(challenger.length<cost){selected=alternative;selectedNine=challenger;cost=challenger.length;}
+    const left=stripeBits(t.raw,original,span),right=stripeBits(alternative,challenger,span);
+    if(left && right){
+      const mixed=combinePaths([t.raw,alternative],[left,right],stride,h);
+      if(mixed){const z=compress(mixed);if(z.length<cost){selected=mixed;selectedNine=z;}}
+    }
+  }
+  const native=selected===t.raw?t.data:deflateSync(selected,{level:5,memLevel:9});
+  const initial=finish(selected,native,stride,t.form.ch,selectedNine);
+  const incumbent=initial.stream;
+  let best=recode(selected,incumbent),bestRaw=selected;
+  let secondary=initial.runner;
+  // Palette and four-channel residuals showed enough recoverable row-level
+  // mismatch to warrant another candidate. Large streams use the R6 budget.
+  if((t.form.type===3 || t.form.type===6) && incumbent.length<=327680 && selected.length<=4194304){
+    const candidate=paletteSheets?groupPath(selected,paletteSheets,t.form.pixels,stride,h):
+      repairPath(selected,residualRows(t.form.pixels,stride,t.form.ch),stride,h,incumbent);
+    if(candidate){
+      const estimate=(bytes:Buffer)=>deflateSync(bytes,{level:9,memLevel:9});
+      const trialNine=estimate(candidate);
+      const threshold=paletteSheets?Math.max(12,incumbent.length/2500):Math.max(64,incumbent.length/1000);
+      if((selectedNine??estimate(selected)).length-trialNine.length>threshold){
+        const result=finish(candidate,deflateSync(candidate,{level:5,memLevel:9}),stride,t.form.ch,trialNine);
+        const encoded=recode(candidate,result.stream);
+        const mix=mosaic(selected,best,candidate,encoded,stride);
+        best=mix.stream;bestRaw=mix.raw;
+        secondary=bestRaw===selected?initial.runner:bestRaw===candidate?result.runner:null;
+      }
+    }
+  }
+  if(secondary && !secondary.equals(best) && secondary.length<best.length*1.12){
+    best=mosaic(bestRaw,best,bestRaw,secondary,stride).stream;
+  }
+  if(best.length>=98304){
+    const result=rebuild(bestRaw,best,{budget:70000});
+    if(result.stream.length<best.length)best=result.stream;
+  }
+  return output(w,h,t.form,best);
 }
 const I=process.env.MAKEFUN_INPUT_DIR??'/input';
 const O=process.env.MAKEFUN_OUTPUT_DIR??'/output';

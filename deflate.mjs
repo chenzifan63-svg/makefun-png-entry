@@ -42,7 +42,7 @@ function frequencies(tokens,a,b){
 }
 function emitBlock(out,tokens,a,b,last){
  const [lf,df]=frequencies(tokens,a,b);const ls=lengths(lf,15),ds=lengths(df,15);
- const L=codes(ls),D=codes(ds);let nl=286,nd=30;
+ let nl=286,nd=30;
  while(nl>257&&!ls[nl-1])nl--;while(nd>1&&!ds[nd-1])nd--;
  const hdr=Array.from(ls.subarray(0,nl)).concat(Array.from(ds.subarray(0,nd)));
  const seq=[], extras=[],cf=new Uint16Array(19);
@@ -51,7 +51,17 @@ function emitBlock(out,tokens,a,b,last){
   let n=end-i;i=end;if(x===0){while(n>=11){let k=Math.min(138,n);rec(18,k-11);n-=k;}if(n>=3){rec(17,n-3);n=0;}while(n--)rec(0);}
   else{rec(x);n--;while(n>=3){let k=Math.min(6,n);rec(16,k-3);n-=k;}while(n--)rec(x);}
  }
- const cs=lengths(cf,7),C=codes(cs);let nc=19;while(nc>4&&!cs[order[nc-1]])nc--;
+ const cs=lengths(cf,7);let nc=19;while(nc>4&&!cs[order[nc-1]])nc--;
+ if(out===null){
+   // Identical counts to bit emission, without constructing canonical
+   // codes or revisiting every token in the block.
+   let bits=17+3*nc;
+   for(let i=0;i<19;i++)bits+=cf[i]*(cs[i]+(i===16?2:i===17?3:i===18?7:0));
+   for(let i=0;i<286;i++)bits+=lf[i]*(ls[i]+(i>256?el[i-257]:0));
+   for(let i=0;i<30;i++)bits+=df[i]*(ds[i]+ed[i]);
+   return bits;
+ }
+ const L=codes(ls),D=codes(ds),C=codes(cs);
  out.write(last?5:4,3);out.write(nl-257,5);out.write(nd-1,5);out.write(nc-4,4);
  for(let i=0;i<nc;i++)out.write(cs[order[i]],3);
  for(let i=0;i<seq.length;i++){const s=seq[i];out.write(C[s],cs[s]);if(s>15)out.write(extras[i],s===16?2:s===17?3:7);}
@@ -63,25 +73,29 @@ function emitBlock(out,tokens,a,b,last){
 // byte/run comparison below checks its entire match before it becomes a token.
 function matches(data,stride,channels){
  const n=data.length,run=new Uint16Array(n+1),vertical=new Uint16Array(n+1),
-  period=new Uint16Array(n+1),hash=new Uint32Array(n+1),prime=0x9e3779b1,steps=[3,5,8,13,21,34,55,89,144,258],powers=new Uint32Array(259);
+  period=new Uint16Array(n+1),hash=new Uint32Array(65536),prime=0x9e3779b1,steps=[3,5,8,13,21,34,55,89,144,258],powers=new Uint32Array(259);
  powers[0]=1;for(let k=1;k<259;k++)powers[k]=Math.imul(powers[k-1],prime);
- for(let i=0;i<n;i++)hash[i+1]=Math.imul(hash[i],prime)+data[i]+1;
+ // The oldest prefix is at most 32 KiB behind and the newest 258 bytes
+ // ahead. A ring retains every queried prefix even for very large images.
+ for(let i=0;i<Math.min(n,257);i++)hash[i+1]=Math.imul(hash[i],prime)+data[i]+1;
  for(let i=n-1;i>=0;i--){run[i]=i+1<n&&data[i]===data[i+1]?Math.min(65534,run[i+1]+1):1;
   if(channels>1&&i>=channels&&data[i]===data[i-channels])period[i]=Math.min(65534,period[i+1]+1);
   if(i>=stride&&data[i]===data[i-stride])vertical[i]=Math.min(65534,vertical[i+1]+1);}
  const l1=new Uint16Array(n),l2=new Uint16Array(n),d1=new Uint16Array(n),d2=new Uint16Array(n);
  const l3=new Uint16Array(n),d3=new Uint16Array(n),tab=steps.map(()=>new Int32Array(65536)),posv=new Int32Array(13);
  for(let i=0;i<n-2;i++){
+  const far=i+257;
+  if(far<n)hash[(far+1)&65535]=Math.imul(hash[far&65535],prime)+data[far]+1;
   const cap=Math.min(258,n-i),r=run[i];let cnt=0;
   if(i&&data[i]===data[i-1]&&r>=3){if(r>=cap){l2[i]=cap;d2[i]=1;continue;}posv[cnt++]=i-1;}
   if(period[i]>=cap){l2[i]=cap;d2[i]=channels;continue;}
   if(stride<=32768&&vertical[i]>=3)posv[cnt++]=i-stride;
-  const H=hash[i];
+  const H=hash[i&65535];
   for(let k=0;k<steps.length;k++){const len=steps[k];if(len>cap)break;
-   const v=(hash[i+len]-Math.imul(H,powers[len]))|0,h=Math.imul(v^(v>>>16),0x85ebca6b)>>>16;
+   const v=(hash[(i+len)&65535]-Math.imul(H,powers[len]))|0,h=Math.imul(v^(v>>>16),0x85ebca6b)>>>16;
    const tabk=tab[k],q=tabk[h]-1;tabk[h]=i+1;
    if(q<0||q<i-32768)continue;
-   if(((hash[q+len]-Math.imul(hash[q],powers[len]))>>>0)!==(v>>>0))continue;
+   if(((hash[(q+len)&65535]-Math.imul(hash[q&65535],powers[len]))>>>0)!==(v>>>0))continue;
    if(!cnt||posv[cnt-1]!==q)posv[cnt++]=q;
   }
   let best=2,near=0,mid=0,bdist=0,ndist=0,mdist=0;
@@ -117,10 +131,24 @@ function hist(ts){
 function optimal(data,m,lo,hi,prior){
  const n=hi-lo,{l1,l2,d1,d2,l3,d3,run,vertical}=m;
  const [lit,dd]=hist(prior),costL=Float64Array.from(el,(v,i)=>v+lit[257+i]),costD=Float64Array.from(ed,(v,i)=>v+dd[i]);
- const dp=new Float64Array(n+270),taken=new Uint32Array(n);
+ // Chunk-local workspace reused by every backward parse of this image.
+ const {dp,taken,ix}=m.work;
+ // A range minimum is only queried by the unrestricted match-length branch.
+ // Mark pages intersecting such a query before building its sparse table.
+ const used=new Uint8Array((n>>>8)+3);
+ for(let a=0;a<n;a++){
+   if(used[a>>>8] && used[(a>>>8)+1] && used[(a+258)>>>8])continue;
+   const i=lo+a,longest=Math.min(l2[i],n-a),d=d2[i];
+   if(longest<11)continue;
+   if(longest===258 && ((d===1&&run[i]>=520)||(d===m.channels&&m.period[i]>=520)||
+      (d===m.stride&&vertical[i]>=520)||(l2[i+1]===258&&d2[i+1]===d&&l2[i+48]===258&&d2[i+48]===d)))continue;
+   for(let page=(a+3)>>>8;page<=(a+longest)>>>8;page++)used[page]=1;
+ }
+ const [,r1,r2,r3,r4,r5]=ix;
+ dp[n]=0;
  // Sparse table of range argmins, built right-to-left, used for the 29 piecewise-flat length costs.
- const ix=Array.from({length:6},()=>new Int32Array(n+270));
- for(const z of ix)z[n]=n;for(let a=n-1;a>=0;a--){
+
+ for(const z of ix)z[n]=0;for(let a=n-1;a>=0;a--){
   const i=lo+a, longest=Math.min(l2[i],n-a), distant=d2[i];
   let val=dp[a+1]+lit[data[i]], chosen=0;
   if(longest===258&&((distant===1&&run[i]>=520||distant===m.channels&&m.period[i]>=520)||(distant===m.stride&&vertical[i]>=520)||(l2[i+1]===258&&d2[i+1]===distant&&l2[i+48]===258&&d2[i+48]===distant))){
@@ -133,13 +161,22 @@ function optimal(data,m,lo,hi,prior){
     for(let k=0;k<29&&bl[k]<=limit;k++){
      const start=a+bl[k], stop=a+Math.min(bl[k+1]-1,limit);
      let j=start;
-     if(stop>start){const sh=31-Math.clz32(stop-start+1),x=ix[sh][start],y=ix[sh][stop-(1<<sh)+1];j=dp[x]<=dp[y]?x:y;}
+     if(stop>start){const sh=31-Math.clz32(stop-start+1),x=start+ix[sh][start],right=stop-(1<<sh)+1,y=right+ix[sh][right];j=dp[x]<=dp[y]?x:y;}
      const v=dp[j]+costL[k]+distCost;if(v<val){val=v;chosen=addTok(j-a,d);}
     }
    }
   }
-  dp[a]=val;taken[a]=chosen;ix[0][a]=a;
-  for(let t=1;t<=5;t++){const x=ix[t-1][a],b=a+(1<<(t-1));const y=b===n?n:ix[t-1][b];ix[t][a]=b>n||dp[x]<=dp[y]?x:y;}
+  dp[a]=val;taken[a]=chosen;
+  if(!used[a>>>8])continue;
+  if(a+31<=n){
+    const o1=val<=dp[a+1]?0:1;r1[a]=o1;
+    const u2=2+r1[a+2],o2=dp[a+o1]<=dp[a+u2]?o1:u2;r2[a]=o2;
+    const u3=4+r2[a+4],o3=dp[a+o2]<=dp[a+u3]?o2:u3;r3[a]=o3;
+    const u4=8+r3[a+8],o4=dp[a+o3]<=dp[a+u4]?o3:u4;r4[a]=o4;
+    const u5=16+r4[a+16];r5[a]=dp[a+o4]<=dp[a+u5]?o4:u5;
+  }else{
+    for(let t=1;t<=5;t++){const x=a+ix[t-1][a],b=a+(1<<(t-1));const y=b<=n?b+ix[t-1][b]:x;ix[t][a]=(dp[x]<=dp[y]?x:y)-a;}
+  }
  }
  const ts=[];for(let a=0;a<n;){const t=taken[a];if(t){ts.push(t);a+=t>>>16;}else{ts.push(data[lo+a]);a++;}}
  return ts;
@@ -168,6 +205,9 @@ function adler(b){let x=1,y=0;for(let i=0;i<b.length;){const end=Math.min(i+5552
 export function optimalDeflate(data,stride,channels=1){
  const m=matches(data,stride,channels);m.stride=stride;m.channels=channels;const all=[];
  const chunk=131072;
+ const workspace=Math.min(data.length,chunk+258)+270;
+ m.work={dp:new Float64Array(workspace),taken:new Uint32Array(workspace),
+   ix:Array.from({length:6},()=>new Uint8Array(workspace))};
  for(let lo=0;lo<data.length;lo+=chunk){const hi=Math.min(lo+chunk,data.length);let ts=[];
   for(let i=lo;i<hi;){const n=Math.min(m.l2[i],hi-i);if(n>=3){ts.push(addTok(n,m.d2[i]));i+=n;}else{ts.push(data[i++]);}}
   if(data.length<1500000)ts=optimal(data,m,lo,hi,ts);
@@ -191,3 +231,7 @@ export function optimalDeflate(data,stride,channels=1){
  const r1=encode(all),r2=encode(refine),compressed=r1.length<r2.length?r1:r2;
  const check=Buffer.alloc(4);check.writeUInt32BE(adler(data));return Buffer.concat([Buffer.from([0x78,0xda]),compressed,check]);
 }
+
+export { Bits, frequencies, lengths as huffmanWidths, emitBlock };
+
+export {codes,lc as lengthCode,dc as distanceCode,bl as lengthBase,bd as distanceBase,el as lengthExtra,ed as distanceExtra};

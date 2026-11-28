@@ -1,8 +1,7 @@
-# Fivefold PNG
-A deterministic screenshot compressor for Node 22.18+ with no package dependencies, generated tables, external executables, clock or network use.
+# Lossless PNG compressor
 
-1. Decode five incoming RGBA8 PNG filter types without discarding hidden color. Consider exact grayscale, truecolor, RGBA, color-key transparency and lossless indexed palette orders.
-2. Construct the five standard PNG filters and five row-adaptive choices. A distributed sample ranks each color representation’s contenders before measuring full-image sizes. For the leading representation, add a dictionary-aware row chooser for non-indexed images and let 12-row regions independently select a coherent filter strategy.
-3. The original RFC 1951 encoder probes ten prefix lengths in a 32 KiB window and verifies match bytes. Entropy-guided splitting localizes dynamic Huffman tables. A backward minimum-cost parse balances literals, lengths and distances; streams below 1.5 MB get an additional first-pass optimization. Compare the compressed alternatives, retaining native DEFLATE as a fallback.
+Run `node main.ts` on Node 22 with the kit's input/output directories or MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR. Only Node standard modules are required.
 
-Run `node main.ts` with `MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` set for local use. Without overrides the directories are `/input` and `/output`. Each `iNNN` input directory supplies its `image.png`; the output has the same shape. The whole batch is processed sequentially and all search budgets are deterministic.
+A scanline is encoded by one legal PNG filter. For indexed pixels, the compressor locates runs of identical source rows and prices one, two and four successive groups with a dictionary. The selected path competes with the incumbent. For four-channel data, a bounded forward and reverse filter repair supplies another candidate.
+
+The stream composer considers switches between two encodings. It retains valid tokens and rechecks copies into a different history within 32 KiB of a switch. It compares the actual transmitted cost of separate or shared Huffman tables and displaced boundaries. Each splice preserves complete filtered scanlines. Its Adler-32 covers the assembled residuals. Large packed streams also receive a bounded trial using a forward projection of matches discovered in reverse. Candidate selection depends only on content and exact compressed size. Local clock readings are used only by the external test scripts.
